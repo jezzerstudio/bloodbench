@@ -1,0 +1,300 @@
+namespace bloodbench
+
+// bloodbench: a tiny hyperfine clone written in Blood (pre-alpha 0.0.28).
+// Runs shell commands repeatedly and reports min/mean/median/max/stddev.
+// All statistics are integer nanoseconds; no floating point involved.
+
+@derive(Copy)
+pub struct Stats {
+    runs: u64,
+    min_ns: u64,
+    mean_ns: u64,
+    median_ns: u64,
+    max_ns: u64,
+    stddev_ns: u64,
+}
+
+pub fn isqrt(n: u64) -> u64 {
+    if n < 2u64 { return n }
+    let x = n
+    let y = (x + 1u64) / 2u64
+    while y < x {
+        x = y
+        y = (x + n / x) / 2u64
+    }
+    x
+}
+
+pub fn compute_stats(times: Vec<u64>) -> Stats {
+    let sorted: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < times.len() {
+        sorted.push(times[i])
+        i += 1u64
+    }
+    sorted.sort()
+    let n = sorted.len()
+    if n == 0u64 {
+        return Stats { runs: 0u64, min_ns: 0u64, mean_ns: 0u64, median_ns: 0u64, max_ns: 0u64, stddev_ns: 0u64 }
+    }
+    let total: u64 = 0u64
+    let j: u64 = 0u64
+    while j < n { total += sorted[j]; j += 1u64 }
+    let mean = total / n
+    let median = if n % 2u64 == 1u64 {
+        sorted[n / 2u64]
+    } else {
+        (sorted[n / 2u64 - 1u64] + sorted[n / 2u64]) / 2u64
+    }
+    // Population variance. Deviations are scaled down by 1024 first so
+    // squaring cannot overflow u64 for any realistic command duration;
+    // the result is scaled back up after the square root.
+    let scale: u64 = 1024u64
+    let var_sum: u64 = 0u64
+    let k: u64 = 0u64
+    while k < n {
+        let diff = if sorted[k] >= mean { sorted[k] - mean } else { mean - sorted[k] }
+        let scaled = diff / scale
+        var_sum += scaled * scaled
+        k += 1u64
+    }
+    let stddev = isqrt(var_sum / n) * scale
+    Stats {
+        runs: n,
+        min_ns: sorted[0],
+        mean_ns: mean,
+        median_ns: median,
+        max_ns: sorted[n - 1u64],
+        stddev_ns: stddev,
+    }
+}
+
+// Human duration from nanoseconds, two decimals: "812.34 µs", "1.23 ms".
+pub fn format_ns(ns: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    if ns < 1000u64 {
+        out.push_u64(ns)
+        out.push_str(" ns")
+        return out.to_str() ?? ""
+    }
+    let divisor: u64 = 1000u64
+    let unit = "µs"
+    if ns >= 1000000000u64 {
+        divisor = 1000000000u64
+        unit = "s"
+    } else if ns >= 1000000u64 {
+        divisor = 1000000u64
+        unit = "ms"
+    }
+    let hundredths = (ns * 100u64 + divisor / 2u64) / divisor
+    out.push_u64(hundredths / 100u64)
+    out.push_str(".")
+    let frac = hundredths % 100u64
+    if frac < 10u64 { out.push_str("0") }
+    out.push_u64(frac)
+    out.push_str(" ")
+    out.push_str(unit)
+    out.to_str() ?? ""
+}
+
+pub fn pad_right(text: str, width: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(text)
+    let i = text.len()
+    while i < width { out.push_str(" "); i += 1u64 }
+    out.to_str() ?? ""
+}
+
+pub fn pad_left(text: str, width: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = text.len()
+    while i < width { out.push_str(" "); i += 1u64 }
+    out.push_str(text)
+    out.to_str() ?? ""
+}
+
+pub fn parse_num(text: str) -> i64 {
+    let bytes: [u8] = text
+    if bytes.len() == 0u64 { return -1i64 }
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let c = bytes[i]
+        if c < 48u8 || c > 57u8 { return -1i64 }
+        n = n * 10u64 + (c - 48u8).to_u64()
+        if n > 100000u64 { return -1i64 }
+        i += 1u64
+    }
+    n.to_i64()
+}
+
+// Run one shell command once; returns (elapsed_ns, ok).
+pub fn run_once(command: str) -> (u64, bool) needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let timer = std.time.Timer.start()
+    let result: Option<std.sys.Output> = try std.sys.Process.run(std.sys.shell_command(command))
+    let elapsed = std.time.Timer.elapsed_ns(timer)
+    (elapsed, result.is_some())
+}
+
+pub fn usage() -> str {
+    "bloodbench 0.1.0 -- a tiny hyperfine clone written in Blood\nusage: bloodbench [OPTIONS] 'COMMAND' ['COMMAND'...]\n  --runs N      timed runs per command (default 5)\n  --warmup N    untimed warmup runs per command (default 1)\n  -h, --help    this help\n  -V, --version version\nCommands run through the host shell with output captured (discarded).\nReports min/mean/median/max/stddev and, with several commands, how\nmuch faster the fastest mean is than each other command.\n"
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let runs: u64 = 5u64
+        let warmup: u64 = 1u64
+        let commands: Vec<str> = []
+        let only_commands = false
+        let ai: u64 = 0u64
+        while ai < args.len() {
+            let a = args[ai].clone()
+            ai += 1u64
+            if only_commands {
+                commands.push(a.clone())
+            } else if a == "--" {
+                only_commands = true
+            } else if a == "--help" || a == "-h" {
+                std.sys.Stdio.write_out(usage())?
+                return
+            } else if a == "--version" || a == "-V" {
+                std.sys.Stdio.write_out("bloodbench 0.1.0 (Blood 0.0.28)\n")?
+                return
+            } else if a == "--runs" || a == "--warmup" {
+                if ai >= args.len() {
+                    std.sys.Stdio.eprintln("bloodbench: ${a} needs a number")
+                    std.os.exit(2u8)
+                }
+                let v = parse_num(args[ai])
+                ai += 1u64
+                if v < 0i64 {
+                    std.sys.Stdio.eprintln("bloodbench: invalid number for ${a}")
+                    std.os.exit(2u8)
+                }
+                if a == "--runs" { runs = v.to_u64() } else { warmup = v.to_u64() }
+            } else if a.starts_with("--runs=") || a.starts_with("--warmup=") {
+                let eq = if a.starts_with("--runs=") { 7u64 } else { 9u64 }
+                let v = parse_num(a[eq..a.len()])
+                if v < 0i64 {
+                    std.sys.Stdio.eprintln("bloodbench: invalid number in ${a}")
+                    std.os.exit(2u8)
+                }
+                if eq == 7u64 { runs = v.to_u64() } else { warmup = v.to_u64() }
+            } else if a.starts_with("-") && a.len() > 1u64 {
+                std.sys.Stdio.eprintln("bloodbench: unknown flag ${a} (try --help)")
+                std.os.exit(2u8)
+            } else {
+                commands.push(a.clone())
+            }
+        }
+        if commands.len() == 0u64 || runs == 0u64 {
+            std.sys.Stdio.eprintln(usage())
+            std.os.exit(2u8)
+        }
+        let all_stats: Vec<Stats> = []
+        let exit_code: u8 = 0u8
+        let ci: u64 = 0u64
+        while ci < commands.len() {
+            let command = commands[ci].clone()
+            ci += 1u64
+            std.sys.Stdio.write_out("Benchmark ${ci}: ${command}\n")?
+            let w: u64 = 0u64
+            while w < warmup {
+                let (_elapsed, _ok) = run_once(command)
+                w += 1u64
+            }
+            let times: Vec<u64> = []
+            let failures: u64 = 0u64
+            let r: u64 = 0u64
+            while r < runs {
+                let (elapsed, ok) = run_once(command)
+                times.push(elapsed)
+                if !ok { failures += 1u64 }
+                r += 1u64
+            }
+            let stats = compute_stats(times)
+            all_stats.push(stats)
+            let out = std.bytes.Bytes.new()
+            out.push_str("  runs ")
+            out.push_u64(stats.runs)
+            out.push_str("  min ")
+            out.push_str(pad_left(format_ns(stats.min_ns), 11u64))
+            out.push_str("  mean ")
+            out.push_str(pad_left(format_ns(stats.mean_ns), 11u64))
+            out.push_str("  median ")
+            out.push_str(pad_left(format_ns(stats.median_ns), 11u64))
+            out.push_str("\n  max  ")
+            out.push_str(pad_left(format_ns(stats.max_ns), 11u64))
+            out.push_str("  stddev ")
+            out.push_str(pad_left(format_ns(stats.stddev_ns), 11u64))
+            if failures > 0u64 {
+                out.push_str("  (${failures} run(s) exited nonzero or failed)")
+                exit_code = 1u8
+            }
+            out.push_str("\n")
+            std.sys.Stdio.write_out(out.view_of())?
+        }
+        if commands.len() > 1u64 {
+            let best: u64 = 0u64
+            let i: u64 = 1u64
+            while i < all_stats.len() {
+                if all_stats[i].mean_ns < all_stats[best].mean_ns { best = i }
+                i += 1u64
+            }
+            let out = std.bytes.Bytes.new()
+            out.push_str("\nSummary: '${commands[best]}' is fastest (mean ")
+            out.push_str(format_ns(all_stats[best].mean_ns))
+            out.push_str(")\n")
+            let j: u64 = 0u64
+            while j < all_stats.len() {
+                if j != best && all_stats[best].mean_ns > 0u64 {
+                    let hundredths = all_stats[j].mean_ns * 100u64 / all_stats[best].mean_ns
+                    out.push_str("  ")
+                    out.push_u64(hundredths / 100u64)
+                    out.push_str(".")
+                    let frac = hundredths % 100u64
+                    if frac < 10u64 { out.push_str("0") }
+                    out.push_u64(frac)
+                    out.push_str("x faster than '${commands[j]}'\n")
+                }
+                j += 1u64
+            }
+            std.sys.Stdio.write_out(out.view_of())?
+        }
+        if exit_code != 0u8 { std.os.exit(exit_code) }
+    }
+}
+
+test "statistics of a known sample" {
+    let times: Vec<u64> = [1000000u64, 2000000u64, 3000000u64, 4000000u64]
+    let s = compute_stats(times)
+    assert s.runs == 4u64
+    assert s.min_ns == 1000000u64
+    assert s.max_ns == 4000000u64
+    assert s.mean_ns == 2500000u64
+    assert s.median_ns == 2500000u64
+    // population stddev of 1,2,3,4 ms is about 1.118 ms
+    assert s.stddev_ns > 1100000u64 && s.stddev_ns < 1140000u64
+    let one: Vec<u64> = [500u64]
+    let s1 = compute_stats(one)
+    assert s1.stddev_ns == 0u64
+    assert s1.median_ns == 500u64
+}
+
+test "duration formatting" {
+    assert format_ns(0u64) == "0 ns"
+    assert format_ns(999u64) == "999 ns"
+    assert format_ns(1500u64) == "1.50 µs"
+    assert format_ns(1234567u64) == "1.23 ms"
+    assert format_ns(2500000000u64) == "2.50 s"
+}
+
+test "isqrt is the floor square root" (seed: u64, mut random: std.Tape) {
+    let n = random.draw<u64>() % 1000000000000u64
+    let r = isqrt(n)
+    assert r * r <= n
+    assert (r + 1u64) * (r + 1u64) > n
+    assert isqrt(0u64) == 0u64
+    assert isqrt(144u64) == 12u64
+}

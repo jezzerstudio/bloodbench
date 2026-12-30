@@ -1,0 +1,6 @@
+Package {
+    name: "bloodbench"
+    version: "0.1.0"
+    entry: "bloodbench.main"
+    ffi: Ffi {}
+}
